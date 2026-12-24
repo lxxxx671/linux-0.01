@@ -1,0 +1,270 @@
+[BITS 16]
+[ORG 0x0000]
+
+;
+;	boot.s (NASM port)
+;
+; boot.s is loaded at 0x7c00 by the bios-startup routines, and moves itself
+; out of the way to address 0x90000, and jumps there.
+;
+; It then loads the system at 0x10000, using BIOS interrupts. Thereafter
+; it disables all interrupts, moves the system down to 0x0000, changes
+; to protected mode, and calls the start of system. System then must
+; RE-initialize the protected mode in it's own tables, and enable
+; interrupts as needed.
+
+; 1.44Mb disks:
+sectors equ 18
+; 1.2Mb disks:
+; sectors equ 15
+; 720kB disks:
+; sectors equ 9
+
+BOOTSEG equ 0x07c0
+INITSEG equ 0x9000
+SYSSEG  equ 0x1000			; system loaded at 0x10000 (65536).
+SYSSIZE equ 0x3000			; system size in 16-byte clicks (192kB)
+ENDSEG	equ SYSSEG + SYSSIZE
+
+start:
+	mov	ax, BOOTSEG
+	mov	ds, ax
+	mov	ax, INITSEG
+	mov	es, ax
+	mov	cx, 256
+	sub	si, si
+	sub	di, di
+	rep	movsw
+	jmp	INITSEG:go
+
+go:	mov	ax, cs
+	mov	ds, ax
+	mov	es, ax
+	mov	ss, ax
+	mov	sp, 0x400		; arbitrary value >>512
+
+	mov	ah, 0x03		; read cursor pos
+	xor	bh, bh
+	int	0x10
+	
+	mov	cx, 24
+	mov	bx, 0x0007		; page 0, attribute 7 (normal)
+	mov	bp, msg1
+	mov	ax, 0x1301		; write string, move cursor
+	int	0x10
+
+; ok, we've written the message, now
+; we want to load the system (at 0x10000)
+
+	mov	ax, SYSSEG
+	mov	es, ax			; segment of 0x010000
+	call	read_it
+	call	kill_motor
+
+; if the read went well we get current cursor position and save it for
+; posterity.
+
+	mov	ah, 0x03		; read cursor pos
+	xor	bh, bh
+	int	0x10			; save it in known place, con_init fetches
+	mov, dx		; it from 0x90510.
+		
+; now we want to move to protected mode ...
+
+	cli				; no interrupts allowed !
+
+; first we move the system to it's rightful place
+
+	mov	ax, 0x0000
+	cld				; 'direction'=0, movs moves forward
+do_move:
+	mov	es, ax			; destination segment
+	add	ax, 0x1000
+	cmp	ax, 0x9000
+	jz	end_move
+	mov	ds, ax			; source segment
+	sub	di, di
+	sub	si, si
+	mov 	cx, 0x8000
+	rep	movsw
+	jmp	do_move
+
+; then we load the segment descriptors
+
+end_move:
+	mov	ax, cs			; right, forgot this at first. didn't work :-)
+	mov	ds, ax
+	lidt	[idt_48]		; load idt with 0,0
+	lgdt	[gdt_48]		; load gdt with whatever appropriate
+
+; that was painless, now we enable A20
+
+	call	empty_8042
+	mov	al, 0xD1		; command write
+	out	0x64, al
+	call	empty_8042
+	mov	al, 0xDF		; A20 on
+	out	0x60, al
+	call	empty_8042
+
+; well, that went ok, I hope. Now we have to reprogram the interrupts :-(
+
+	mov	al, 0x11		; initialization sequence
+	out	0x20, al		; send it to 8259A-1
+	dw	0x00eb, 0x00eb		; jmp $+2, jmp $+2
+	out	0xA0, al		; and to 8259A-2
+	dw	0x00eb, 0x00eb
+	mov	al, 0x20		; start of hardware int's (0x20)
+	out	0x21, al
+	dw	0x00eb, 0x00eb
+	mov	al, 0x28		; start of hardware int's 2 (0x28)
+	out	0xA1, al
+	dw	0x00eb, 0x00eb
+	mov	al, 0x04		; 8259-1 is master
+	out	0x21, al
+	dw	0x00eb, 0x00eb
+	mov	al, 0x02		; 8259-2 is slave
+	out	0xA1, al
+	dw	0x00eb, 0x00eb
+	mov	al, 0x01		; 8086 mode for both
+	out	0x21, al
+	dw	0x00eb, 0x00eb
+	out	0xA1, al
+	dw	0x00eb, 0x00eb
+	mov	al, 0xFF		; mask off all interrupts for now
+	out	0x21, al
+	dw	0x00eb, 0x00eb
+	out	0xA1, al
+
+; Well, now's the time to actually move into protected mode.
+
+	mov	ax, 0x0001		; protected mode (PE) bit
+	lmsw	ax			; This is it!
+	jmp	dword 0x0008:0x0000	; jmp offset 0 of segment 8 (cs)
+
+; This routine checks that the keyboard command queue is empty
+empty_8042:
+	dw	0x00eb, 0x00eb
+	in	al, 0x64		; 8042 status port
+	test	al, 2			; is input buffer full?
+	jnz	empty_8042		; yes - loop
+	ret
+
+; This routine loads the system at address 0x10000
+sread:	dw 1				; sectors read of current track
+head:	dw 0				; current head
+track:	dw 0				; current track
+
+read_it:
+	mov	ax, es
+	test	ax, 0x0fff
+die:	jne	die			; es must be at 64kB boundary
+	xor	bx, bx			; bx is starting address within segment
+rp_read:
+	mov	ax, es
+	cmp	ax, ENDSEG		; have we loaded all yet?
+	jb	ok1_read
+	ret
+ok1_read:
+	mov	ax, sectors
+	sub	ax, [sread]
+	mov	cx, ax
+	shl	cx, 9
+	add	cx, bx
+	jnc	ok2_read
+	je	ok2_read
+	xor	ax, ax
+	sub	ax, bx
+	shr	ax, 9
+ok2_read:
+	call	read_track
+	mov	cx, ax
+	add	ax, [sread]
+	cmp	ax, sectors
+	jne	ok3_read
+	mov	ax, 1
+	sub	ax, [head]
+	jne	ok4_read
+	inc	word [track]
+ok4_read:
+	mov	[head], ax
+	xor	ax, ax
+ok3_read:
+	mov	[sread], ax
+	shl	cx, 9
+	add	bx, cx
+	jnc	rp_read
+	mov	ax, es
+	add	ax, 0x1000
+	mov	es, ax
+	xor	bx, bx
+	jmp	rp_read
+
+read_track:
+	push	ax
+	push	bx
+	push	cx
+	push	dx
+	mov	dx, [track]
+	mov	cx, [sread]
+	inc	cx
+	mov	ch, dl
+	mov	dx, [head]
+	mov	dh, dl
+	mov	dl, 0
+	and	dx, 0x0100
+	mov	ah, 2
+	int	0x13
+	jc	bad_rt
+	pop	dx
+	pop	cx
+	pop	bx
+	pop	ax
+	ret
+bad_rt:	mov	ax, 0
+	mov	dx, 0
+	int	0x13
+	pop	dx
+	pop	cx
+	pop	bx
+	pop	ax
+	jmp	read_track
+
+; This procedure turns off the floppy drive motor
+kill_motor:
+	push	dx
+	mov	dx, 0x3f2
+	mov	al, 0
+	out	dx, al
+	pop	dx
+	ret
+
+gdt:
+	dw	0, 0, 0, 0		; dummy
+
+	dw	0x07FF			; 8Mb - limit=2047 (2048*4096=8Mb)
+	dw	0x0000			; base address=0
+	dw	0x9A00			; code read/exec
+	dw	0x00C0			; granularity=4096, 386
+
+	dw	0x07FF			; 8Mb - limit=2047 (2048*4096=8Mb)
+	dw	0x0000			; base address=0
+	dw	0x9200			; data read/write
+	dw	0x00C0			; granularity=4096, 386
+
+idt_48:
+	dw	0			; idt limit=0
+	dw	0, 0			; idt base=0L
+
+gdt_48:
+	dw	0x800			; gdt limit=2048, 256 GDT entries
+	dw	gdt, 0x9		; gdt base = 0X9xxxx
+	
+msg1:
+	db	13, 10
+	db	"Loading system ..."
+	db	13, 10, 13, 10
+
+; Boot sector padding and magic signature
+times 510 - ($ - $$) db 0
+dw 0xAA55
